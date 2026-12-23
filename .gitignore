@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.vcs_cache/
+_selftest/
+build/
+dist/
+*.egg-info/
+.DS_Store
+*.spec
+vendor/*
+!vendor/README.md

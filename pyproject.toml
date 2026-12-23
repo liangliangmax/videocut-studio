@@ -1,0 +1,23 @@
+[project]
+name = "videocut-studio"
+version = "0.1.0"
+description = "无损视频切割：stream copy 分段，保留码率/位深/Dolby Vision"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7",     # GUI（M2）
+    "python-mpv",       # libmpv 绑定，预览硬解
+]
+
+[project.scripts]
+vcs = "vcs.cli:main"
+vcs-gui = "vcs.ui.app:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"
