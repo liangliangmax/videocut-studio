@@ -58,7 +58,8 @@ def scan(src: str | Path, on_progress=None, use_cache: bool = True,
                               "-show_entries", "packet=pts_time,pos,flags",
                               "-of", "csv=p=0", str(p))
     proc = __import__("subprocess").Popen(cmd, stdout=__import__("subprocess").PIPE,
-                                          stderr=__import__("subprocess").PIPE, text=True, bufsize=1 << 20)
+                                          stderr=__import__("subprocess").PIPE, text=True, bufsize=1 << 20,
+                                          creationflags=ffproc.CNO)
     keys: list[float] = []
     offs: list[int] = []
     last_report = 0.0

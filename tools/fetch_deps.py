@@ -28,7 +28,8 @@ WANT = ("ffmpeg.exe", "ffprobe.exe")
 def platform_tag(override: str | None = None) -> str:
     if override:
         return override
-    return {"nt": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    # 注意：Windows 上 sys.platform 是 "win32" 不是 "nt"，要用 os.name 判断
+    return {"nt": "windows", "darwin": "macos"}.get(os.name, "linux")
 
 
 def download(url: str, dst: Path) -> None:

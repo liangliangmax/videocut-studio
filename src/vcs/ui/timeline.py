@@ -25,7 +25,8 @@ LANES = [QColor("#2f5f8f"), QColor("#3c7a5e"), QColor("#7a5f3c"), QColor("#5f4a8
 
 TICKS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200]
 RULER_H = 26
-LANE_Y = 46
+THUMB_H = 44                      # 缩略图带：ruler 下方
+LANE_Y = RULER_H + THUMB_H + 2   # 段块 lane 下移让位缩略图带
 LANE_H = 42
 MIN_GAP_PX = 78
 
@@ -58,11 +59,14 @@ class TimelineWidget(QWidget):
         self.keys: list[float] = []
         self.cuts: list[float] = []
         self.segments: list = []
+        self.thumbs: list[tuple[float, object]] = []   # (t, QImage) 缩略图带
         self.playhead = 0.0
         self.view = (0.0, 1.0)
         self.snap_preview: tuple[float, float] | None = None
 
         self._drag = -1
+        self._scrub = False              # 拖轴体=播放头跟手 scrub（画面实时变）
+        self._hover_t: float | None = None   # 鼠标在轴体上的悬停时间（切点@光标用）
         self._drag_off = 0.0
         self.fnt = QFont("Menlo" if sys.platform == "darwin" else "Consolas")
         self.fnt.setPixelSize(11)
@@ -89,6 +93,10 @@ class TimelineWidget(QWidget):
 
     def set_segments(self, segs: list):
         self.segments = segs
+        self.update()
+
+    def set_thumbs(self, thumbs: list):
+        self.thumbs = thumbs
         self.update()
 
     def set_playhead(self, t: float):
@@ -151,9 +159,18 @@ class TimelineWidget(QWidget):
             return
         if y <= RULER_H + 4:
             self.seekRequested.emit(min(max(t, 0.0), self.duration))
+            return
+        if self.duration:                      # 拖轴体 = 播放头跟手 scrub（画面实时变）
+            self._scrub = True
+            self.seekRequested.emit(min(max(t, 0.0), self.duration))
 
     def mouseMoveEvent(self, ev):
         x = ev.position().x()
+        if self.duration:
+            self._hover_t = min(max(self.x2t(x), 0.0), self.duration)
+        if self._scrub:
+            self.seekRequested.emit(min(max(self.x2t(x), 0.0), self.duration))
+            return
         if self._drag < 0:
             self.setCursor(Qt.SizeHorCursor if self._marker_at(x) >= 0
                            else (Qt.PointingHandCursor if ev.position().y() <= RULER_H + 4
@@ -164,6 +181,7 @@ class TimelineWidget(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, ev):
+        self._scrub = False
         if self._drag >= 0:
             if self.snap_preview:
                 self.cutMoved.emit(self._drag, self.snap_preview[0])
@@ -179,6 +197,11 @@ class TimelineWidget(QWidget):
             self.pan((self.view[1] - self.view[0]) * (0.2 if ev.angleDelta().y() < 0 else -0.2))
             return
         self.zoom(1 / 1.3 if ev.angleDelta().y() > 0 else 1.3, self.x2t(ev.position().x()))
+
+    @property
+    def hover_t(self) -> float | None:
+        """鼠标最后一次停在轴体上的时间；没进过轴体为 None。"""
+        return self._hover_t
 
     # ---------- 绘制 ----------
     def paintEvent(self, ev):
@@ -199,6 +222,7 @@ class TimelineWidget(QWidget):
         step = next((t for t in TICKS if t / span * w >= MIN_GAP_PX), TICKS[-1])
 
         self._paint_ruler(p, w, a, b, span, step)
+        self._paint_thumbs(p, w, a, b)
         self._paint_keyframes(p, w, a, b)
         self._paint_segments(p, w, a, b)
         self._paint_cuts(p, w, h)
@@ -231,6 +255,25 @@ class TimelineWidget(QWidget):
             n += 1
         p.setPen(QColor("#3a3d42"))
         p.drawLine(0, RULER_H, w, RULER_H)
+
+    def _paint_thumbs(self, p, w, a, b):
+        """缩略图带：均匀抽的帧画在 ruler 下方；缩放视图时格子跟着变宽/裁掉。"""
+        if not self.thumbs:
+            return
+        n = len(self.thumbs)
+        cell = w / max(n, 1) if self.duration else 0
+        span = max(b - a, 1e-6)
+        for t, img in self.thumbs:
+            px = self.t2x(t)
+            cw = max(cell * (b - a) / self.duration if self.duration else 0, 24)
+            if px + cw < 0 or px > w:
+                continue
+            r = QRectF(px, RULER_H + 1, cw, THUMB_H - 2)
+            p.drawImage(r, img)
+            p.setPen(QColor(0, 0, 0, 90))
+            p.drawLine(int(px), RULER_H + 1, int(px), RULER_H + THUMB_H)
+        p.setPen(QColor("#3a3d42"))
+        p.drawLine(0, RULER_H + THUMB_H, w, RULER_H + THUMB_H)
 
     def _paint_keyframes(self, p, w, a, b):
         if not self.keys:

@@ -5,12 +5,13 @@ import os
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QKeySequence
+from PySide6.QtCore import Qt, QTimer, QThread, Signal
+from PySide6.QtGui import QAction, QColor, QKeySequence, QImage
+from ..ffproc import locate as ff_locate
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter,
-                               QStatusBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSlider,
+                               QSplitter, QStatusBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import plan as _plan
 from .. import verify as _verify
@@ -26,6 +27,39 @@ def hsize(n: float) -> str:
             return f"{n:.0f} {u}" if u == "B" else f"{n:.2f} {u}"
         n /= 1024
     return f"{n:.2f} TiB"
+
+
+class ThumbWorker(QThread):
+    """后台均匀抽帧做缩略图带：ffmpeg -ss t -frames:v 1；失败静默跳过，不冻 UI。"""
+    done = Signal(object)
+
+    def __init__(self, path, duration, parent=None):
+        super().__init__(parent)
+        self.path = path
+        self.duration = max(duration, 1.0)
+
+    def run(self):
+        import subprocess, tempfile
+        n = min(48, max(10, int(self.duration // 120) + 6))
+        times = [i * self.duration / n for i in range(n)]
+        ffmpeg = ff_locate("ffmpeg")
+        tmp = tempfile.gettempdir()
+        out = []
+        for t in times:
+            png = os.path.join(tmp, f"vcs_thumb_{int(t * 1000)}.png")
+            try:
+                r = subprocess.run([ffmpeg, "-ss", f"{t:.3f}", "-i", self.path,
+                                    "-frames:v", "1", "-vf", "scale=160:-2", "-y", png],
+                                   capture_output=True, timeout=60, creationflags=ffproc_CNO)
+                if r.returncode == 0 and os.path.exists(png):
+                    img = QImage(png)
+                    if not img.isNull():
+                        out.append((t, img))
+                if os.path.exists(png):
+                    os.remove(png)
+            except Exception:
+                pass
+        self.done.emit(out)
 
 
 class MainWindow(QMainWindow):
@@ -64,6 +98,8 @@ class MainWindow(QMainWindow):
         self.preview = MpvWidget()
         self.preview.positionChanged.connect(self.on_position)
         self.preview.durationChanged.connect(lambda d: None)
+        self.preview.error.connect(lambda m: (self.log_line(f"✗ 预览不可用: {m}"),
+                                              self.statusBar().showMessage(f"⚠ 预览不可用: {m}")))
         self.preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         v.addWidget(self.preview, 5)
 
@@ -74,7 +110,7 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         for text, slot in (("⏮", lambda: self.preview.seek(0)),
                            ("◀", lambda: self.preview.step_frame(-1)),
-                           ("▶‖", self.preview.toggle),
+                           ("▶‖", self._toggle_play),
                            ("▶", lambda: self.preview.step_frame(1)),
                            ("⏭", lambda: self.preview.seek(self.p.duration - 0.1))):
             b = QPushButton(text)
@@ -92,6 +128,16 @@ class MainWindow(QMainWindow):
         self.speed.currentTextChanged.connect(lambda t: self.preview.set_speed(float(t)))
         bar.addWidget(self.speed)
         bar.addSpacing(16)
+        bar.addWidget(QLabel("音量"))
+        self.vol = QSlider(Qt.Orientation.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(100)
+        self.vol.setFixedWidth(120)
+        self.vol.setToolTip("预览音量 0–100。只影响预览播放的声音；输出文件不受影响——"
+                           "切割是 stream copy，音频包原样搬运，码率/音量都不变。")
+        self.vol.valueChanged.connect(self.preview.set_volume)
+        bar.addWidget(self.vol)
+        bar.addSpacing(16)
         bar.addWidget(QLabel("缩放"))
         for text, fn in (("-", lambda: self.timeline.zoom(1.6)), ("+", lambda: self.timeline.zoom(1 / 1.6)),
                          ("适应", self.timeline.fit)):
@@ -99,8 +145,14 @@ class MainWindow(QMainWindow):
             b.setFixedWidth(44)
             b.clicked.connect(fn)
             bar.addWidget(b)
+        self.btn_cut_at_cursor = QPushButton("＋切点@光标")
+        self.btn_cut_at_cursor.setFixedWidth(96)
+        self.btn_cut_at_cursor.setToolTip("鼠标停在时间轴轴体上时点它：在光标处打切点（不用双击）；"
+                                          "鼠标没进过轴体则按播放位打")
+        self.btn_cut_at_cursor.clicked.connect(self.add_cut_at_cursor)
+        bar.addWidget(self.btn_cut_at_cursor)
         bar.addStretch(1)
-        bar.addWidget(QLabel("I=在播放位置打切点  双击时间轴=加切点  右键切点=删除"))
+        bar.addWidget(QLabel("拖轴体=跟手scrub  滚轮=缩放  shift+滚轮=平移  尺点击=跳  双击=加切点  右键切点=删除  I=播放位切点"))
         v.addLayout(bar)
 
         # 时间轴接线（实例已在走带之前创建）
@@ -215,7 +267,7 @@ class MainWindow(QMainWindow):
     def keyPressEvent(self, ev):
         k = ev.key()
         if k == Qt.Key_Space:
-            self.preview.toggle()
+            self._toggle_play()
         elif k == Qt.Key_Left:
             self.preview.step_frame(-1)
         elif k == Qt.Key_Right:
@@ -262,6 +314,10 @@ class MainWindow(QMainWindow):
         self.log_line("正在扫描关键帧：需要通读整个文件的包索引，大文件（几十 GB）可能要几分钟，"
                       "进度条会走；扫过一次后会缓存，再打开就秒出")
 
+    def _on_thumbs(self, thumbs):
+        self.timeline.set_thumbs(thumbs)
+        self.log_line(f"缩略图 {len(thumbs)} 帧已抽（后台 ffmpeg，不冻 UI）")
+
     def _on_scan_progress(self, frac: float, n: int):
         self.prog.setValue(int(frac * 100))
         self.prog.setFormat(f"扫描关键帧 %p%（已扫 {n} 个关键帧）")
@@ -272,6 +328,9 @@ class MainWindow(QMainWindow):
         self.p.info = meta["info"]
         g = meta["gop"]
         self.timeline.set_media(self.p.duration, keys)
+        self._thumbw = ThumbWorker(self.p.path, self.p.duration, self)
+        self._thumbw.done.connect(self._on_thumbs)
+        self._thumbw.start()
         self.btn_cut.setEnabled(bool(keys))
         self.btn_only.setEnabled(bool(keys))
         self.prog.setFormat("就绪")
@@ -298,6 +357,14 @@ class MainWindow(QMainWindow):
             return
         self.p.cuts.append(round(t, 3))
         self.refresh_plan()
+
+    def add_cut_at_cursor(self):
+        """＋切点@光标：鼠标悬停处打切点（比双击稳）。"""
+        t = self.timeline.hover_t
+        if t is None:
+            t = self._pos
+            self.log_line("鼠标还没进过时间轴：按播放位打了切点")
+        self.add_cut(t)
 
     def cut_at_playhead(self):
         if self.p.duration:
@@ -436,6 +503,15 @@ class MainWindow(QMainWindow):
 
     # ---------------- 播放位置 ----------------
     _pos = 0.0
+
+    def _toggle_play(self):
+        self.preview.toggle()
+        self._diag_pos = self._pos
+        QTimer.singleShot(2500, self._play_diag)
+
+    def _play_diag(self):
+        # 播放停滞诊断：Δ≈0 = mpv 没真放（vo/gpu/音频初始化问题），日志留痕供跨机器排查
+        self.log_line(f"play+2.5s: pos {self._pos:.2f}（Δ{self._pos - self._diag_pos:+.2f}）")
 
     def on_position(self, t: float):
         self._pos = t

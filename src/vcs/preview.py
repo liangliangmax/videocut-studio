@@ -59,6 +59,15 @@ def load_mpv():
     orig = ctypes.util.find_library
     if lib:
         ctypes.util.find_library = lambda n: lib if n == "mpv" else orig(n)
+        # python-mpv 的 import 不走 ctypes.util.find_library，它直接按名字 CDLL，
+        # Windows 上 DLL 搜索路径含 PATH——把 dll 所在目录临时加进去，否则 import mpv 抛 OSError
+        dll_dir = str(Path(lib).parent)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = dll_dir + os.pathsep + old_path
+        try:
+            os.add_dll_directory(dll_dir)          # Python 3.8+ Windows；旧版本没有就忽略
+        except (AttributeError, OSError):
+            pass
     try:
         import mpv as _m
         _mpv_mod = _m
@@ -89,15 +98,21 @@ def gpu_context() -> str | None:
     return None
 
 
-def create(wid: int | None = None, **extra):
+def create(wid: int | None = None, mode: str = "full", **extra):
     """建 mpv 实例。
 
+    mode：full=硬解嵌入；nohw=软解嵌入；audio=纯音频（vo=null，预览黑但走带活）。
     关键区别：`vo=libmpv` 只用于应用自己通过 render API 取帧绘制；**要把画面嵌进
     Qt 的原生窗口（传 wid），必须用 vo=gpu + 合适的 gpu-context**，否则 mpv 不会
     创建任何输出，表现是 video_codec/current_vo 全为 None，窗口里只剩脏帧存。
     """
     mpv = load_mpv()
     kw = dict(terminal="no", ytdl=False, keep_open="yes", hwdec=hwdec())
+    if mode == "nohw":
+        kw["hwdec"] = "no"
+    if mode == "audio":
+        kw["vo"] = "null"
+        wid = None
     if wid:
         kw.update(wid=str(wid), vo="gpu")
         ctx = gpu_context()

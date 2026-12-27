@@ -66,10 +66,16 @@ class MpvWidget(QWidget):
         self._thread.start()
 
     def _serve(self, wid: int):
-        try:
-            player = _preview.create(wid=wid)
-        except Exception as e:                       # noqa: BLE001
-            self.error.emit(f"{type(e).__name__}: {e}")
+        player = None
+        last_err = None
+        for mode in ("full", "nohw", "audio"):      # 逐级降级：硬解→软解→纯音频
+            try:
+                player = _preview.create(wid=wid, mode=mode)
+                break
+            except Exception as e:                   # noqa: BLE001
+                last_err = f"{mode}: {type(e).__name__}: {e}"
+        if player is None:
+            self.error.emit(last_err or "libmpv 创建失败")
             self._thread = None
             return
         self.ready.emit()
@@ -113,6 +119,8 @@ class MpvWidget(QWidget):
             p.speed = args[0]
         elif name == "volume":
             p.volume = args[0]
+        elif name == "mute":
+            p.aid = "no"                 # 无音频设备的机器：mpv 音频初始化卡死播放 → 禁音频重试
         elif name == "snapshot":
             # 顺带成为正式功能：导出当前帧做封面/缩略图
             p.command("screenshot-to-file", args[0], args[1] if len(args) > 1 else "video")

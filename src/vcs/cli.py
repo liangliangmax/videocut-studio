@@ -169,7 +169,8 @@ def cmd_doctor(a):
     for tool in ("ffmpeg", "ffprobe"):
         try:
             path = ffproc.locate(tool)
-            out = subprocess.run([path, "-version"], capture_output=True, text=True).stdout
+            out = subprocess.run([path, "-version"], capture_output=True, text=True,
+                                 creationflags=ffproc.CNO).stdout
             line(True, tool, f"{path}\n     {out.splitlines()[0] if out else '?'}")
         except Exception:
             line(False, tool, "未找到",
@@ -243,7 +244,7 @@ def cmd_selftest(a):
                     "-f", "lavfi", "-i", f"sine=frequency=440:duration={secs}",
                     "-c:v", "libx265", "-pix_fmt", "p010le", "-x265-params",
                     "keyint=60:min-keyint=60:scenecut=0:pools=4", "-c:a", "aac", "-b:a", "256k",
-                    str(src)], check=True)
+                    str(src)], check=True, creationflags=ffproc.CNO)
     cuts = ",".join(f"{i * (secs / 4):.2f}" for i in range(1, 4))
     print(f"切点: {cuts}")
     ns = argparse.Namespace(src=str(src), cuts=cuts, mode="copy", min_gap=0.5,

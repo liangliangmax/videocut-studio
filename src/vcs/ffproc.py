@@ -21,6 +21,10 @@ class FFmpegError(RuntimeError):
     pass
 
 
+# Windows 下 subprocess 调 ffmpeg/ffprobe 一律无控制台窗口（CREATE_NO_WINDOW），否则黑框框弹不停
+CNO = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
 def bundle_dirs() -> list[Path]:
     """打包运行（PyInstaller）时，程序自己所在的目录 —— 让 exe 能自带 ffmpeg/libmpv，
     不依赖目标机器装没装。源码运行时返回空。"""
@@ -45,7 +49,8 @@ def _project_root() -> Path | None:
 def vendor_dir() -> Path | None:
     """项目自带的第三方二进制目录：vendor/windows、vendor/macos、vendor/linux。
     这样 clone 完把 exe 丢进去就能离线构建，不必在系统里装 ffmpeg。"""
-    tag = {"nt": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    # 注意：Windows 上 sys.platform 是 "win32" 不是 "nt"，要用 os.name 判断
+    tag = {"nt": "windows", "darwin": "macos"}.get(os.name, "linux")
     for base in bundle_dirs() + ([_project_root()] if _project_root() else []):
         if base is None:
             continue
@@ -78,7 +83,8 @@ def locate(tool: str) -> str:
 
 
 def version() -> str:
-    out = subprocess.run([locate("ffmpeg"), "-version"], capture_output=True, text=True)
+    out = subprocess.run([locate("ffmpeg"), "-version"], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", creationflags=CNO)
     return out.stdout.splitlines()[0] if out.stdout else "unknown"
 
 
@@ -88,7 +94,8 @@ def ffprobe_args(*extra: str) -> list[str]:
 
 def ffprobe_json(*extra: str) -> dict:
     cmd = ffprobe_args("-of", "json", *extra)
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=CNO)
     if p.returncode != 0:
         raise FFmpegError(f"ffprobe 失败: {p.stderr.strip()[:400]}")
     return json.loads(p.stdout or "{}")
@@ -99,7 +106,8 @@ _KV = re.compile(r"^([a-zA-Z_]+)=([^\n]*)$")
 
 def run_with_progress(cmd: list[str], on_progress=None, timeout: float | None = None) -> subprocess.CompletedProcess:
     """执行 ffmpeg（要求命令里带 `-progress pipe:1`），逐行解析 out_time_ms / frame 等字段。"""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace", bufsize=1, creationflags=CNO)
     last = {"out_time_sec": None, "frame": None, "speed": None}
     assert proc.stdout is not None
     for line in proc.stdout:

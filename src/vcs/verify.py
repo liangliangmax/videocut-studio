@@ -49,7 +49,7 @@ def packet_count(path: str | Path, select: str) -> int | None:
                                   "-show_entries", "stream=nb_read_packets",
                                   "-of", "csv=p=0", str(path))
         import subprocess
-        r = subprocess.run(out, capture_output=True, text=True)
+        r = subprocess.run(out, capture_output=True, text=True, creationflags=ffproc.CNO)
         v = r.stdout.strip()
         return int(v) if v.isdigit() else None
     except Exception:
