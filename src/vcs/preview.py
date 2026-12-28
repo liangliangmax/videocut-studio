@@ -22,11 +22,12 @@ def find_libmpv() -> str | None:
     env = os.environ.get("VCS_LIBMPV")
     if env and Path(env).exists():
         return env
-    # 打包版/项目自带：先找 exe 旁边与 vendor/<平台>，再找系统位置
+    # 打包版/项目自带：先找 exe 旁边、项目 deps/、vendor/<平台>，再找系统位置
     names = _WIN if os.name == "nt" else ("libmpv.2.dylib", "libmpv.dylib")
-    from .ffproc import vendor_dir as _vendor
-    vd = _vendor()
-    bases = [Path.cwd(), Path(__file__).parent] + list(_bundle_dirs()) + ([vd] if vd else [])
+    from .ffproc import deps_dir as _deps, vendor_dir as _vendor
+    dd, vd = _deps(), _vendor()
+    bases = list(_bundle_dirs()) + ([dd] if dd else []) + ([vd] if vd else []) \
+        + [Path.cwd(), Path(__file__).parent]
     for base in bases:
         for name in names:
             p = base / name

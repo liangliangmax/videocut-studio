@@ -145,9 +145,13 @@ src/vcs/
   Windows 上双击 `build_exe.bat`，或 `py -3.11 tools\build_windows_exe.py`。
 - 默认 **onedir**（`dist\VideoCutStudio\` 整个目录），不用 `--onefile`：PySide6 + libmpv 的单文件每次启动
   要解压到临时目录，慢且容易被杀软当成可疑程序。onedir 拷走即用。
-- `tools/copy_deps.py` 会把 `ffmpeg.exe`/`ffprobe.exe`/`libmpv-2.dll` 复制进产物目录；代码里
-  `ffproc.locate()` 和 `preview.find_libmpv()` 会先查 **exe 同目录**（`sys.frozen` / `sys._MEIPASS`），
-  所以目标机器不装 ffmpeg 也能跑。缺 libmpv 只是没预览，切割不受影响。
+- 打包依赖全部放在项目 **`deps/`**：`ffmpeg.exe`、`ffprobe.exe`、`libmpv-2.dll` 及同目录 dll
+  （`lua51.dll`、`vulkan-1.dll`、`libcrypto-3-x64.dll`、`libssl-3-x64.dll`），详见 `deps/README.md`。
+  构建脚本直接读取 `deps/`，不需要到处下载或依赖系统 PATH；`tools/copy_deps.py` 会把它们全部复制进
+  产物目录。代码里 `ffproc.locate()` 和 `preview.find_libmpv()` 会先查 **exe 同目录**
+  （`sys.frozen` / `sys._MEIPASS`），源码运行则查项目 `deps/`，所以目标机器不装 ffmpeg 也能跑。
+- 源码运行与已就绪的 `.venv` 下重复编译都不再走 pip，离线也能直接打包；把 `dist\VideoCutStudio\`
+  整个目录拷走即可使用。
 - exe 没签名，首次运行 Windows 会弹 SmartScreen「已保护你的电脑」→「更多信息 → 仍要运行」。
 - 打完的验证方式：GUI 直接双击；命令行自检走源码版（`py -m vcs doctor`），别用 GUI exe 跑 CLI。
 - **自己机器上用不着打包**：`py -3.11 -m venv .venv && .venv\Scripts\pip install -e . && start.bat` 就够了，

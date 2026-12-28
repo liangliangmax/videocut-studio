@@ -1,12 +1,11 @@
-"""下载并解出打包需要的外部二进制，放进 vendor/<平台>/。
+"""下载并解出打包需要的外部二进制，放进项目的 deps/ 目录。
 
-为什么要有这个：clone 仓库 → 直接打包，前提是不要求那台机器预先装好 ffmpeg。
-GitHub 单文件超 100MB 会被拒（Gyan 的 ffmpeg.exe 就是这个量级），所以这些文件
-不入 git，只在构建前拉一次；拉下来的 vendor/ 已在 .gitignore 里。
+项目已经自带完整的 deps/（ffmpeg.exe、ffprobe.exe、libmpv-2.dll 及同目录 dll），
+平时打包不需要运行本脚本；它只用于换机器 / deps 丢失时重新拉取 ffmpeg+ffprobe。
+libmpv-2.dll 及其依赖 dll 仍需手动放进 deps/。
 
 用法（Windows）：
-    py -3.12 tools\\fetch_deps.py            # 拉 ffmpeg + ffprobe（约 114 MB 压缩包）
-    py -3.12 tools\\fetch_deps.py --mpv URL  # 顺带把某个 libmpv 包里需要的 dll 也说明一下
+    py -3.12 tools\\fetch_deps.py            # 拉 ffmpeg + ffprobe 到 deps/（约 114 MB 压缩包）
 """
 from __future__ import annotations
 
@@ -50,7 +49,7 @@ def download(url: str, dst: Path) -> None:
             rc = subprocess.run(["curl", "-fL", "--retry", "3", "-o", str(tmp), url]).returncode
             if rc != 0 or not tmp.exists() or tmp.stat().st_size < 1 << 20:
                 tmp.unlink(missing_ok=True)
-                raise RuntimeError("下载失败：请手动下载后解压到 vendor/<平台>/（见 vendor/README.md）")
+                raise RuntimeError("下载失败：请手动下载 ffmpeg 后把 ffmpeg.exe/ffprobe.exe 解压到 deps/")
     tmp.replace(dst)
 
 
@@ -88,20 +87,20 @@ def extract_ffmpeg(zp: Path, out: Path) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dest", default=None, help="目标目录，默认 vendor/<当前平台>")
+    ap.add_argument("--dest", default=None, help="目标目录，默认项目 deps/")
     ap.add_argument("--keep-zip", action="store_true")
     ap.add_argument("--force", action="store_true", help="已存在也重新拉")
-    ap.add_argument("--mpv", default=None, help="libmpv 压缩包 URL（可选，仅预览需要）")
+    ap.add_argument("--mpv", default=None, help="（兼容保留）libmpv 需手动放进 deps/")
     ap.add_argument("--platform", choices=("windows", "macos", "linux"), default=None,
-                    help="存到哪个 vendor 子目录（默认当前平台；给别的机器准备时可显式指定）")
+                    help="（兼容保留）仅用于提示当前平台")
     a = ap.parse_args()
 
     tag = platform_tag(a.platform)
     cur = platform_tag()
     if cur != "windows":
         print(f"! 当前平台 {cur}：拉到的是 Windows 二进制，本机跑不了。"
-              "这个脚本是给 Windows 构建用的；若要替别的机器预拉依赖，加 --platform windows")
-    out = Path(a.dest) if a.dest else (ROOT / "vendor" / tag)
+              "这个脚本是给 Windows 构建用的")
+    out = Path(a.dest) if a.dest else (ROOT / "deps")
     out.mkdir(parents=True, exist_ok=True)
 
     have = [n for n in WANT if (out / n).exists()]
@@ -125,14 +124,10 @@ def main() -> int:
                 print(f" {'✓' if rc == 0 else '✗'} {n} 自检 {'通过' if rc == 0 else '失败（缺 dll？）'}")
 
     mpv = next((p for p in out.glob("libmpv*.dll")), None) or next(out.glob("mpv*.dll"), None)
-    if a.mpv:
-        print("\nlibmpv：请把该包解压后，把 bin 目录里的 libmpv-2.dll **以及它同目录的所有 dll**"
-              "一起放进 " + str(out) + "\n  （只放一个 dll 而缺同侧 dll，是「拷过去预览打不开」的头号原因）")
-    elif not mpv:
-        print("\n· 没有 libmpv：切割不受影响，只是没画面预览。想要预览就手动把"
-              f" libmpv-2.dll（连同它依赖的 dll）放进 {out}")
-        print("  我没能核实某个 libmpv 下载直链的稳定性，所以不替你猜 URL —— "
-              "用 mpv 官方 Windows 包或你已有机器上的 dll 都行。")
+    if not mpv:
+        print("\n· deps/ 里还没有 libmpv-2.dll：请把 mpv shared 构建里的 libmpv-2.dll"
+              " 以及它同目录的 dll（lua51.dll、vulkan-1.dll、libcrypto-3-x64.dll、"
+              "libssl-3-x64.dll）一起放进 " + str(out))
 
     print(f"\n目标目录：{out}")
     print("下一步：py -3.12 tools\\build_windows_exe.py")

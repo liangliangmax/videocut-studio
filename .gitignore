@@ -10,3 +10,7 @@ dist/
 *.spec
 vendor/*
 !vendor/README.md
+deps/*.exe
+deps/*.dll
+deps/*.dylib
+deps/*.so
