@@ -79,8 +79,6 @@ class MpvWidget(QWidget):
             self._thread = None
             return
         self.ready.emit()
-        if self._pending:
-            self._q.put(("load", (self._pending,)))
         while not self._stop.is_set():
             try:
                 cmd = self._q.get(timeout=0.08)
@@ -151,10 +149,11 @@ class MpvWidget(QWidget):
         self._q.put((name, args))
 
     def load(self, path: str):
+        # 必须先入队：线程可能早已启动并在等命令（窗口显示后才打开文件时，
+        # _serve 启动时那次 _pending 检查早已过去，只设 _pending 永远没人读 → 预览黑屏）
         self._pending = path
+        self._q.put(("load", (path,)))
         self._start()
-        if self._thread is None:          # 窗口还没 realize，showEvent 时 _serve 会自己取
-            self._pending = path
 
     def play(self):
         self._send("pause", "no")

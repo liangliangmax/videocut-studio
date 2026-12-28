@@ -8,7 +8,7 @@ from __future__ import annotations
 import sys
 from bisect import bisect_left, bisect_right
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -60,13 +60,19 @@ class TimelineWidget(QWidget):
         self.cuts: list[float] = []
         self.segments: list = []
         self.thumbs: list[tuple[float, object]] = []   # (t, QImage) 缩略图带
+        self.thumb_total = 0                            # 本批缩略图预计总帧数（决定格子宽度）
         self.playhead = 0.0
         self.view = (0.0, 1.0)
         self.snap_preview: tuple[float, float] | None = None
 
         self._drag = -1
         self._scrub = False              # 拖轴体=播放头跟手 scrub（画面实时变）
-        self._hover_t: float | None = None   # 鼠标在轴体上的悬停时间（切点@光标用）
+        self._hover_t: float | None = None   # 鼠标当前在轴体上的实时位置（B 键用）
+        self._hover_anchor: float | None = None  # 鼠标在轴体上停稳/点过的位置（切点@光标用）
+        self._dwell = QTimer(self)
+        self._dwell.setSingleShot(True)
+        self._dwell.setInterval(150)
+        self._dwell.timeout.connect(self._commit_hover)
         self._drag_off = 0.0
         self.fnt = QFont("Menlo" if sys.platform == "darwin" else "Consolas")
         self.fnt.setPixelSize(11)
@@ -85,6 +91,9 @@ class TimelineWidget(QWidget):
         self.duration = max(duration, 1.0)
         self.keys = keys
         self.view = (0.0, self.duration)
+        self._hover_t = None
+        self._hover_anchor = None
+        self._dwell.stop()
         self.update()
 
     def set_cuts(self, cuts: list[float]):
@@ -95,8 +104,16 @@ class TimelineWidget(QWidget):
         self.segments = segs
         self.update()
 
-    def set_thumbs(self, thumbs: list):
-        self.thumbs = thumbs
+    def set_thumbs(self, thumbs: list, total: int | None = None):
+        self.thumbs = sorted(thumbs, key=lambda x: x[0])
+        self.thumb_total = max(len(self.thumbs), 0 if total is None else int(total))
+        self.update()
+
+    def add_thumb(self, t: float, img):
+        """后台抽到一帧就插进来（按时间排序），边抽边显示。"""
+        i = bisect_left([x[0] for x in self.thumbs], t)
+        self.thumbs.insert(i, (t, img))
+        self.thumb_total = max(self.thumb_total, len(self.thumbs))
         self.update()
 
     def set_playhead(self, t: float):
@@ -147,6 +164,12 @@ class TimelineWidget(QWidget):
     def mousePressEvent(self, ev):
         x, y = ev.position().x(), ev.position().y()
         t = self.x2t(x)
+        if ev.button() == Qt.LeftButton and self.duration:
+            # 点过的位置直接算作锚点（停稳/点击后移开鼠标去按钮，也不会被途中的移动改掉）
+            self._hover_anchor = min(max(t, 0.0), self.duration)
+            self._hover_t = self._hover_anchor
+            self._dwell.stop()
+            self.update()
         if ev.button() == Qt.RightButton:
             i = self._marker_at(x)
             if i >= 0:
@@ -168,6 +191,7 @@ class TimelineWidget(QWidget):
         x = ev.position().x()
         if self.duration:
             self._hover_t = min(max(self.x2t(x), 0.0), self.duration)
+            self._dwell.start()          # 停稳 150ms 才把锚点定到这里；移向按钮途中不会覆盖
         if self._scrub:
             self.seekRequested.emit(min(max(self.x2t(x), 0.0), self.duration))
             return
@@ -192,6 +216,15 @@ class TimelineWidget(QWidget):
     def mouseDoubleClickEvent(self, ev):
         self.cutAdded.emit(min(max(self.x2t(ev.position().x()), 0.0), self.duration))
 
+    def leaveEvent(self, ev):
+        self._dwell.stop()               # 离开轴体去点按钮：保留最后停稳的位置
+        super().leaveEvent(ev)
+
+    def _commit_hover(self):
+        if self._hover_t is not None:
+            self._hover_anchor = self._hover_t
+            self.update()
+
     def wheelEvent(self, ev):
         if ev.modifiers() & Qt.ShiftModifier:
             self.pan((self.view[1] - self.view[0]) * (0.2 if ev.angleDelta().y() < 0 else -0.2))
@@ -200,7 +233,12 @@ class TimelineWidget(QWidget):
 
     @property
     def hover_t(self) -> float | None:
-        """鼠标最后一次停在轴体上的时间；没进过轴体为 None。"""
+        """鼠标在轴体上停稳（或点过）的位置时间；没停过为 None。"""
+        return self._hover_anchor
+
+    @property
+    def live_hover_t(self) -> float | None:
+        """鼠标此刻在轴体上的实时位置（鼠标停在轴体上按 B 时用）。"""
         return self._hover_t
 
     # ---------- 绘制 ----------
@@ -223,6 +261,7 @@ class TimelineWidget(QWidget):
 
         self._paint_ruler(p, w, a, b, span, step)
         self._paint_thumbs(p, w, a, b)
+        self._paint_hover(p, w)
         self._paint_keyframes(p, w, a, b)
         self._paint_segments(p, w, a, b)
         self._paint_cuts(p, w, h)
@@ -259,9 +298,13 @@ class TimelineWidget(QWidget):
     def _paint_thumbs(self, p, w, a, b):
         """缩略图带：均匀抽的帧画在 ruler 下方；缩放视图时格子跟着变宽/裁掉。"""
         if not self.thumbs:
+            if self.thumb_total:
+                p.setPen(DIM)
+                p.setFont(self.fnt)
+                p.drawText(QRectF(0, RULER_H + 1, w, THUMB_H - 2), Qt.AlignCenter, "缩略图生成中…")
             return
-        n = len(self.thumbs)
-        cell = w / max(n, 1) if self.duration else 0
+        n = max(self.thumb_total, len(self.thumbs), 1)
+        cell = w / n if self.duration else 0
         span = max(b - a, 1e-6)
         for t, img in self.thumbs:
             px = self.t2x(t)
@@ -274,6 +317,15 @@ class TimelineWidget(QWidget):
             p.drawLine(int(px), RULER_H + 1, int(px), RULER_H + THUMB_H)
         p.setPen(QColor("#3a3d42"))
         p.drawLine(0, RULER_H + THUMB_H, w, RULER_H + THUMB_H)
+
+    def _paint_hover(self, p, w):
+        """预览“＋切点@光标”会落在哪：鼠标停稳/点过的位置画一条点线。"""
+        if self._hover_anchor is None:
+            return
+        px = self.t2x(self._hover_anchor)
+        if -1 <= px <= w + 1:
+            p.setPen(QPen(QColor(255, 255, 255, 110), 1, Qt.DotLine))
+            p.drawLine(int(px), RULER_H + 1, int(px), LANE_Y + LANE_H + 2)
 
     def _paint_keyframes(self, p, w, a, b):
         if not self.keys:

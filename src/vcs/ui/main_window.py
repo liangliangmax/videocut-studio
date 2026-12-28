@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QThread, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QImage
-from ..ffproc import locate as ff_locate
+from ..ffproc import CNO, locate as ff_locate
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSlider,
@@ -30,7 +30,11 @@ def hsize(n: float) -> str:
 
 
 class ThumbWorker(QThread):
-    """后台均匀抽帧做缩略图带：ffmpeg -ss t -frames:v 1；失败静默跳过，不冻 UI。"""
+    """后台均匀抽帧做缩略图带：并行 ffmpeg -ss t -frames:v 1。
+
+    抽到一帧就通过 one 发一帧，界面边抽边显示；大文件抽帧慢，不再干等整批结束。
+    """
+    one = Signal(float, object)
     done = Signal(object)
 
     def __init__(self, path, duration, parent=None):
@@ -38,27 +42,58 @@ class ThumbWorker(QThread):
         self.path = path
         self.duration = max(duration, 1.0)
 
+    @staticmethod
+    def count(duration: float) -> int:
+        return min(48, max(10, int(max(duration, 1.0) // 120) + 6))
+
     def run(self):
         import subprocess, tempfile
-        n = min(48, max(10, int(self.duration // 120) + 6))
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        n = self.count(self.duration)
         times = [i * self.duration / n for i in range(n)]
         ffmpeg = ff_locate("ffmpeg")
         tmp = tempfile.gettempdir()
-        out = []
-        for t in times:
-            png = os.path.join(tmp, f"vcs_thumb_{int(t * 1000)}.png")
+        pid = os.getpid()
+
+        def grab(arg):
+            idx, t = arg
+            png = os.path.join(tmp, f"vcs_thumb_{pid}_{idx}.png")
             try:
                 r = subprocess.run([ffmpeg, "-ss", f"{t:.3f}", "-i", self.path,
                                     "-frames:v", "1", "-vf", "scale=160:-2", "-y", png],
-                                   capture_output=True, timeout=60, creationflags=ffproc_CNO)
+                                   capture_output=True, timeout=60, creationflags=CNO)
                 if r.returncode == 0 and os.path.exists(png):
-                    img = QImage(png)
-                    if not img.isNull():
-                        out.append((t, img))
-                if os.path.exists(png):
-                    os.remove(png)
+                    return t, png
             except Exception:
                 pass
+            try:
+                if os.path.exists(png):
+                    os.remove(png)
+            except OSError:
+                pass
+            return t, None
+
+        out = []
+        # 4K 60fps 长视频单帧 seek+解码约 1~2 秒；并行抽帧把整批时间压到原来 1/6 左右
+        workers = min(8, max(2, os.cpu_count() or 4), n)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(grab, (i, t)) for i, t in enumerate(times)]
+            for fut in as_completed(futs):
+                try:
+                    t, png = fut.result()
+                except Exception:
+                    continue
+                if not png:
+                    continue
+                img = QImage(png)
+                try:
+                    os.remove(png)
+                except OSError:
+                    pass
+                if not img.isNull():
+                    out.append((t, img))
+                    self.one.emit(t, img)
+        out.sort(key=lambda x: x[0])
         self.done.emit(out)
 
 
@@ -147,12 +182,13 @@ class MainWindow(QMainWindow):
             bar.addWidget(b)
         self.btn_cut_at_cursor = QPushButton("＋切点@光标")
         self.btn_cut_at_cursor.setFixedWidth(96)
-        self.btn_cut_at_cursor.setToolTip("鼠标停在时间轴轴体上时点它：在光标处打切点（不用双击）；"
-                                          "鼠标没进过轴体则按播放位打")
+        self.btn_cut_at_cursor.setToolTip("先在时间轴上要下刀的位置停一下（或点一下，点线即落点），"
+                                          "再点这个按钮；鼠标停在目标处直接按 B 更稳（不用移开鼠标）。"
+                                          "没在轴体上停过则按播放位打")
         self.btn_cut_at_cursor.clicked.connect(self.add_cut_at_cursor)
         bar.addWidget(self.btn_cut_at_cursor)
         bar.addStretch(1)
-        bar.addWidget(QLabel("拖轴体=跟手scrub  滚轮=缩放  shift+滚轮=平移  尺点击=跳  双击=加切点  右键切点=删除  I=播放位切点"))
+        bar.addWidget(QLabel("拖轴体=跟手scrub  滚轮=缩放  shift+滚轮=平移  尺点击=跳  双击=加切点  右键切点=删除  I=播放位切点  B=鼠标处切点"))
         v.addLayout(bar)
 
         # 时间轴接线（实例已在走带之前创建）
@@ -274,6 +310,8 @@ class MainWindow(QMainWindow):
             self.preview.step_frame(1)
         elif k in (Qt.Key_I,):
             self.cut_at_playhead()
+        elif k in (Qt.Key_B,):
+            self.cut_at_mouse()
         elif k in (Qt.Key_O,):
             self.mark_out()
         else:
@@ -297,6 +335,7 @@ class MainWindow(QMainWindow):
         self.out_edit.setText(self.p.out_dir)
         self.file_label.setText(Path(fn).name)
         self.table.setRowCount(0)
+        self.timeline.set_thumbs([])                  # 清掉上一个视频的缩略图
         self.log.clear()
         self.log_line(f"打开: {fn}")
         try:
@@ -314,7 +353,14 @@ class MainWindow(QMainWindow):
         self.log_line("正在扫描关键帧：需要通读整个文件的包索引，大文件（几十 GB）可能要几分钟，"
                       "进度条会走；扫过一次后会缓存，再打开就秒出")
 
+    def _on_thumb(self, t, img):
+        if self.sender() is not self._thumbw:          # 已切到别的视频，丢掉旧任务结果
+            return
+        self.timeline.add_thumb(t, img)
+
     def _on_thumbs(self, thumbs):
+        if self.sender() is not self._thumbw:
+            return
         self.timeline.set_thumbs(thumbs)
         self.log_line(f"缩略图 {len(thumbs)} 帧已抽（后台 ffmpeg，不冻 UI）")
 
@@ -328,7 +374,9 @@ class MainWindow(QMainWindow):
         self.p.info = meta["info"]
         g = meta["gop"]
         self.timeline.set_media(self.p.duration, keys)
+        self.timeline.set_thumbs([], total=ThumbWorker.count(self.p.duration))
         self._thumbw = ThumbWorker(self.p.path, self.p.duration, self)
+        self._thumbw.one.connect(self._on_thumb)
         self._thumbw.done.connect(self._on_thumbs)
         self._thumbw.start()
         self.btn_cut.setEnabled(bool(keys))
@@ -359,11 +407,19 @@ class MainWindow(QMainWindow):
         self.refresh_plan()
 
     def add_cut_at_cursor(self):
-        """＋切点@光标：鼠标悬停处打切点（比双击稳）。"""
+        """＋切点@光标：按鼠标在时间轴上停稳/点过的位置打切点。"""
         t = self.timeline.hover_t
         if t is None:
             t = self._pos
-            self.log_line("鼠标还没进过时间轴：按播放位打了切点")
+            self.log_line("鼠标还没在时间轴上停过：按播放位打了切点")
+        self.add_cut(t)
+
+    def cut_at_mouse(self):
+        """鼠标正停在时间轴上时按 B：就在鼠标当前处打切点（不用把鼠标移去按钮）。"""
+        t = self.timeline.live_hover_t
+        if t is None or not self.timeline.underMouse():
+            self.log_line("鼠标先停在时间轴要下刀的位置，再按 B")
+            return
         self.add_cut(t)
 
     def cut_at_playhead(self):

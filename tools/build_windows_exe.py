@@ -33,6 +33,19 @@ def venv_py(root: Path) -> Path:
         else (root / ".venv" / "bin" / "python")
 
 
+def clean_build_env() -> dict:
+    """去掉 PATH 里的 conda/anaconda 目录再交给 PyInstaller。
+
+    否则 PyInstaller 分析 Qt6Core.dll 的 icuuc.dll 依赖时，会把 anaconda 的
+    icuuc.dll（C++ 修饰名导出，没有 ucnv_open）收进 _internal；运行时它盖掉
+    系统自带的 icuuc.dll，导致 import QtCore 报“找不到指定的程序”。
+    """
+    env = os.environ.copy()
+    parts = env.get("PATH", "").split(os.pathsep)
+    env["PATH"] = os.pathsep.join(p for p in parts if "conda" not in p.lower())
+    return env
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--onefile", action="store_true",
@@ -69,8 +82,10 @@ def main() -> int:
     if run([vpy, "-m", "pip", "install", "-q", "pyinstaller"]):
         return 1
 
+    build_env = clean_build_env()
+
     print("\n--- 环境自检 ---")
-    subprocess.call([str(vpy), "-m", "vcs", "doctor"])      # 不阻断，只提示
+    subprocess.call([str(vpy), "-m", "vcs", "doctor"], env=build_env)      # 不阻断，只提示
 
     print("\n--- PyInstaller ---")
     cmd = [str(vpy), "-m", "PyInstaller", "--noconfirm", "--clean", "--name", NAME,
@@ -78,14 +93,25 @@ def main() -> int:
            "--exclude-module", "tkinter"]
     cmd += ["--onefile"] if a.onefile else ["--onedir"]
     cmd += ["--paths", str(ROOT / "src"), str(ROOT / "launcher.py")]
-    if run(cmd, cwd=str(ROOT)):
+    if run(cmd, cwd=str(ROOT), env=build_env):
         print("✗ 打包失败。常见原因：没装 Visual C++ 运行库、杀毒软件拦了写盘、PySide6 版本过新。")
         return 1
 
     out = ROOT / "dist" / (f"{NAME}.exe" if a.onefile else NAME)
     target = out if out.is_dir() else out.parent
+
+    # 兜底：Qt6Core.dll 依赖 Windows 自带的 icuuc.dll；若 _internal 里混入了别的
+    # icuuc.dll / icudt*.dll（例如 conda 的），运行时会盖掉系统版本导致 QtCore 加载失败。
+    idir = target / "_internal" if (target / "_internal").is_dir() else target
+    for p in list(idir.glob("icuuc*.dll")) + list(idir.glob("icudt*.dll")):
+        try:
+            p.unlink()
+            print(f"已清理会盖掉系统 ICU 的文件：{p.name}")
+        except OSError:
+            pass
+
     print(f"\n--- 复制外部依赖到 {target} ---")
-    subprocess.call([str(vpy), str(ROOT / "tools" / "copy_deps.py"), str(target)])
+    subprocess.call([str(vpy), str(ROOT / "tools" / "copy_deps.py"), str(target)], env=build_env)
 
     size = sum(f.stat().st_size for f in target.rglob("*") if f.is_file()) / 2**20 if target.is_dir() else 0
     print(f"\n完成。产物：{out}" + (f"  共 {size:.0f} MiB" if size else ""))

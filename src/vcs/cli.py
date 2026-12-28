@@ -181,8 +181,8 @@ def cmd_doctor(a):
         import PySide6
         line(True, "PySide6（界面）", getattr(PySide6, "__version__", "?"))
     except Exception as e:
-        line(False, "PySide6（界面）", type(e).__name__,
-             f"在项目目录执行 {'.venv\\Scripts\\pip install -e .' if win else '.venv/bin/pip install -e .'}")
+        cmd = ".venv\\Scripts\\pip install -e ." if win else ".venv/bin/pip install -e ."
+        line(False, "PySide6（界面）", type(e).__name__, f"在项目目录执行 {cmd}")
 
     try:
         from .preview import find_libmpv
