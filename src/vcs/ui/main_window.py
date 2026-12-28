@@ -30,34 +30,32 @@ def hsize(n: float) -> str:
 
 
 class ThumbWorker(QThread):
-    """后台均匀抽帧做缩略图带：并行 ffmpeg -ss t -frames:v 1。
+    """后台按指定时刻并行抽帧：ffmpeg -ss t -frames:v 1。
 
-    抽到一帧就通过 one 发一帧，界面边抽边显示；大文件抽帧慢，不再干等整批结束。
+    抽到一帧就通过 one 发一帧，界面边抽边显示；时间轴缩放/平移时由
+    TimelineWidget 发出 thumbsWanted，这里只抽当前视窗缺的那些帧。
     """
     one = Signal(float, object)
     done = Signal(object)
 
-    def __init__(self, path, duration, parent=None):
+    def __init__(self, path, times, parent=None):
         super().__init__(parent)
         self.path = path
-        self.duration = max(duration, 1.0)
-
-    @staticmethod
-    def count(duration: float) -> int:
-        return min(48, max(10, int(max(duration, 1.0) // 120) + 6))
+        self.times = [round(float(t), 3) for t in times]
 
     def run(self):
         import subprocess, tempfile
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        n = self.count(self.duration)
-        times = [i * self.duration / n for i in range(n)]
+        if not self.times:
+            self.done.emit([])
+            return
         ffmpeg = ff_locate("ffmpeg")
         tmp = tempfile.gettempdir()
-        pid = os.getpid()
+        tag = f"{os.getpid()}_{id(self)}"
 
         def grab(arg):
             idx, t = arg
-            png = os.path.join(tmp, f"vcs_thumb_{pid}_{idx}.png")
+            png = os.path.join(tmp, f"vcs_thumb_{tag}_{idx}.png")
             try:
                 r = subprocess.run([ffmpeg, "-ss", f"{t:.3f}", "-i", self.path,
                                     "-frames:v", "1", "-vf", "scale=160:-2", "-y", png],
@@ -75,9 +73,9 @@ class ThumbWorker(QThread):
 
         out = []
         # 4K 60fps 长视频单帧 seek+解码约 1~2 秒；并行抽帧把整批时间压到原来 1/6 左右
-        workers = min(8, max(2, os.cpu_count() or 4), n)
+        workers = min(8, max(2, os.cpu_count() or 4), len(self.times))
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(grab, (i, t)) for i, t in enumerate(times)]
+            futs = [ex.submit(grab, (i, t)) for i, t in enumerate(self.times)]
             for fut in as_completed(futs):
                 try:
                     t, png = fut.result()
@@ -97,6 +95,15 @@ class ThumbWorker(QThread):
         self.done.emit(out)
 
 
+def norm_cuts(cuts, min_gap: float = 0.05) -> list[float]:
+    """切点规范化：始终升序、去重（相距 < min_gap 视为同一点）。"""
+    out: list[float] = []
+    for c in sorted(round(float(x), 3) for x in cuts):
+        if not out or c - out[-1] >= min_gap:
+            out.append(c)
+    return out
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -107,6 +114,12 @@ class MainWindow(QMainWindow):
         self.on_verify_done = None
         self.ask_output = True            # 交互式确认输出目录；自动化测试里关掉
         self._scan = self._cutw = self._ver = None
+        self._thumbw = None
+        self._thumb_gen = 0
+        self._thumb_queue: list[float] = []
+        self._thumb_queued: set[float] = set()
+        self._thumb_active = False
+        self._thumb_logged = False
         self._build_ui()
         self._build_menu()
         self.setStatusBar(QStatusBar())
@@ -196,6 +209,7 @@ class MainWindow(QMainWindow):
         self.timeline.cutMoved.connect(self.move_cut)
         self.timeline.cutRemoved.connect(self.remove_cut)
         self.timeline.seekRequested.connect(self.on_seek)
+        self.timeline.thumbsWanted.connect(self._on_thumbs_wanted)
         v.addWidget(self.timeline, 2)
 
         # 下半：段列表 + 日志
@@ -331,6 +345,13 @@ class MainWindow(QMainWindow):
             self.load(fn)
 
     def load(self, fn: str):
+        # 作废上一个视频还在跑的缩略图任务，清空队列
+        self._thumb_gen += 1
+        self._thumb_queue = []
+        self._thumb_queued = set()
+        self._thumb_active = False
+        self._thumb_logged = False
+        self._thumbw = None
         self.p = Project(path=fn, out_dir=str(Path(fn).parent))
         self.out_edit.setText(self.p.out_dir)
         self.file_label.setText(Path(fn).name)
@@ -354,15 +375,48 @@ class MainWindow(QMainWindow):
                       "进度条会走；扫过一次后会缓存，再打开就秒出")
 
     def _on_thumb(self, t, img):
-        if self.sender() is not self._thumbw:          # 已切到别的视频，丢掉旧任务结果
-            return
+        w = self.sender()
+        if not isinstance(w, ThumbWorker) or getattr(w, "token", -1) != self._thumb_gen:
+            return                                    # 已切到别的视频，丢掉旧任务结果
         self.timeline.add_thumb(t, img)
 
-    def _on_thumbs(self, thumbs):
-        if self.sender() is not self._thumbw:
+    def _on_thumbs_wanted(self, times):
+        """时间轴当前视窗（缩放/平移后）缺少的缩略图时刻 → 排队后台抽取。"""
+        if not self.p.path or not self.p.info or not times:
             return
-        self.timeline.set_thumbs(thumbs)
-        self.log_line(f"缩略图 {len(thumbs)} 帧已抽（后台 ffmpeg，不冻 UI）")
+        for t in times:
+            key = round(float(t), 3)
+            if key not in self._thumb_queued:
+                self._thumb_queued.add(key)
+                self._thumb_queue.append(key)
+        self._pump_thumbs()
+
+    def _pump_thumbs(self):
+        if self._thumb_active or not self._thumb_queue or not self.p.path:
+            return
+        batch = self._thumb_queue[:16]
+        del self._thumb_queue[:16]
+        w = ThumbWorker(self.p.path, batch, self)
+        w.token = self._thumb_gen
+        w.one.connect(self._on_thumb)
+        w.done.connect(self._on_thumbs_batch_done)
+        self._thumbw = w
+        self._thumb_active = True
+        w.start()
+
+    def _on_thumbs_batch_done(self, results):
+        w = self.sender()
+        if not isinstance(w, ThumbWorker):
+            return
+        for t in w.times:
+            self._thumb_queued.discard(round(float(t), 3))
+        if getattr(w, "token", -1) != self._thumb_gen:
+            return
+        self._thumb_active = False
+        if results and not self._thumb_logged:
+            self._thumb_logged = True
+            self.log_line(f"缩略图 {len(results)} 帧已抽（后台 ffmpeg，不冻 UI）")
+        self._pump_thumbs()
 
     def _on_scan_progress(self, frac: float, n: int):
         self.prog.setValue(int(frac * 100))
@@ -373,12 +427,7 @@ class MainWindow(QMainWindow):
         self.p.offs = meta.get("offs") or []
         self.p.info = meta["info"]
         g = meta["gop"]
-        self.timeline.set_media(self.p.duration, keys)
-        self.timeline.set_thumbs([], total=ThumbWorker.count(self.p.duration))
-        self._thumbw = ThumbWorker(self.p.path, self.p.duration, self)
-        self._thumbw.one.connect(self._on_thumb)
-        self._thumbw.done.connect(self._on_thumbs)
-        self._thumbw.start()
+        self.timeline.set_media(self.p.duration, keys)   # 会自动请求当前视窗的缩略图
         self.btn_cut.setEnabled(bool(keys))
         self.btn_only.setEnabled(bool(keys))
         self.prog.setFormat("就绪")
@@ -401,9 +450,9 @@ class MainWindow(QMainWindow):
     def add_cut(self, t: float):
         if not self.p.duration:
             return
-        if min([abs(t - c) for c in self.p.cuts] or [9e9]) < 0.05:
+        if any(abs(t - c) < 0.05 for c in self.p.cuts):
             return
-        self.p.cuts.append(round(t, 3))
+        self.p.cuts = norm_cuts(self.p.cuts + [round(t, 3)])
         self.refresh_plan()
 
     def add_cut_at_cursor(self):
@@ -431,7 +480,7 @@ class MainWindow(QMainWindow):
 
     def pop_cut(self):
         if self.p.cuts:
-            self.p.cuts.pop()
+            self.p.cuts = norm_cuts(self.p.cuts)[:-1]
             self.refresh_plan()
 
     def clear_cuts(self):
@@ -439,15 +488,19 @@ class MainWindow(QMainWindow):
         self.refresh_plan()
 
     def move_cut(self, i: int, t: float):
-        if 0 <= i < len(self.p.cuts):
-            ordered = sorted(self.p.cuts)
-            old = self.p.cuts[i]
-            self.p.cuts = [c for c in ordered if abs(c - old) > 1e-6] + [round(t, 3)]
+        # i 是时间轴上按升序排列的切点序号；始终按升序处理，拖过其它切点/重排也不会错位
+        ordered = norm_cuts(self.p.cuts)
+        if 0 <= i < len(ordered):
+            ordered[i] = round(t, 3)
+            self.p.cuts = norm_cuts(ordered)
             self.refresh_plan()
 
     def remove_cut(self, i: int):
-        if 0 <= i < len(self.p.cuts):
-            self.p.cuts.pop(i)
+        # 同样按时间轴显示顺序（升序）删除，不能直接 pop 未排序的 p.cuts
+        ordered = norm_cuts(self.p.cuts)
+        if 0 <= i < len(ordered):
+            ordered.pop(i)
+            self.p.cuts = ordered
             self.refresh_plan()
 
     def _apply_container_rule(self, *_a):
@@ -540,7 +593,7 @@ class MainWindow(QMainWindow):
             return
         before = {round(float(x), 3) for x in self.p.cuts}
         added = sorted(set(round(float(x), 3) for x in pts) - before)
-        self.p.cuts = sorted(before | set(added))
+        self.p.cuts = norm_cuts(list(before) + added)
         self.refresh_plan()
         self.log_line(f"已补 {len(added)} 个切点（按 {self.limit_gb.value():g} GB 均分）："
                       + "、".join(fmt(t) for t in added))

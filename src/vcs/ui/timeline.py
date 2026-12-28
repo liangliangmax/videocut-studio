@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import sys
 from bisect import bisect_left, bisect_right
 
@@ -29,6 +30,9 @@ THUMB_H = 44                      # 缩略图带：ruler 下方
 LANE_Y = RULER_H + THUMB_H + 2   # 段块 lane 下移让位缩略图带
 LANE_H = 42
 MIN_GAP_PX = 78
+TARGET_CELL_W = 110              # 缩略图带每格的目标像素宽；放大后按当前视窗重新抽更细的帧
+NICE_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
+THUMB_CACHE_MAX = 1200           # 缩略图缓存上限（每张约 160x90），超了丢离视窗最远的
 
 
 def fmt(t: float, with_hour: bool = False) -> str:
@@ -47,6 +51,7 @@ class TimelineWidget(QWidget):
     cutAdded = Signal(float)
     cutMoved = Signal(int, float)
     cutRemoved = Signal(int)
+    thumbsWanted = Signal(list)      # 当前视窗缺少的缩略图时刻（秒）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -59,11 +64,16 @@ class TimelineWidget(QWidget):
         self.keys: list[float] = []
         self.cuts: list[float] = []
         self.segments: list = []
-        self.thumbs: list[tuple[float, object]] = []   # (t, QImage) 缩略图带
-        self.thumb_total = 0                            # 本批缩略图预计总帧数（决定格子宽度）
+        self.thumbs: list[tuple[float, object]] = []   # (t, QImage) 缩略图缓存，按时间升序
+        self._thumb_times: list[float] = []             # 与 thumbs 同步的时间列表（bisect 用）
+        self.thumb_total = 0                            # 兼容字段：当前缓存帧数
         self.playhead = 0.0
         self.view = (0.0, 1.0)
         self.snap_preview: tuple[float, float] | None = None
+        self._thumb_req = QTimer(self)
+        self._thumb_req.setSingleShot(True)
+        self._thumb_req.setInterval(120)               # 合并连续的滚轮缩放/平移
+        self._thumb_req.timeout.connect(self._emit_thumbs_wanted)
 
         self._drag = -1
         self._scrub = False              # 拖轴体=播放头跟手 scrub（画面实时变）
@@ -94,6 +104,8 @@ class TimelineWidget(QWidget):
         self._hover_t = None
         self._hover_anchor = None
         self._dwell.stop()
+        self.set_thumbs([])
+        self._schedule_thumb_request()
         self.update()
 
     def set_cuts(self, cuts: list[float]):
@@ -106,14 +118,27 @@ class TimelineWidget(QWidget):
 
     def set_thumbs(self, thumbs: list, total: int | None = None):
         self.thumbs = sorted(thumbs, key=lambda x: x[0])
-        self.thumb_total = max(len(self.thumbs), 0 if total is None else int(total))
+        self._thumb_times = [x[0] for x in self.thumbs]
+        self.thumb_total = len(self.thumbs)
         self.update()
 
     def add_thumb(self, t: float, img):
         """后台抽到一帧就插进来（按时间排序），边抽边显示。"""
-        i = bisect_left([x[0] for x in self.thumbs], t)
-        self.thumbs.insert(i, (t, img))
-        self.thumb_total = max(self.thumb_total, len(self.thumbs))
+        t = round(float(t), 3)
+        i = bisect_left(self._thumb_times, t)
+        if i < len(self._thumb_times) and abs(self._thumb_times[i] - t) < 1e-3:
+            self.thumbs[i] = (t, img)
+        else:
+            self._thumb_times.insert(i, t)
+            self.thumbs.insert(i, (t, img))
+        # 缓存太多时丢掉离当前视窗中心最远的帧，避免长时间缩放/平移吃内存
+        if len(self.thumbs) > THUMB_CACHE_MAX:
+            c = (self.view[0] + self.view[1]) / 2
+            keep = sorted(self.thumbs, key=lambda x: abs(x[0] - c))[:THUMB_CACHE_MAX - 200]
+            keep.sort(key=lambda x: x[0])
+            self.thumbs = keep
+            self._thumb_times = [x[0] for x in keep]
+        self.thumb_total = len(self.thumbs)
         self.update()
 
     def set_playhead(self, t: float):
@@ -124,6 +149,7 @@ class TimelineWidget(QWidget):
     def fit(self):
         if self.duration:
             self.view = (0.0, self.duration)
+            self._schedule_thumb_request()
             self.update()
 
     def zoom(self, factor: float, anchor: float | None = None):
@@ -138,6 +164,7 @@ class TimelineWidget(QWidget):
         if b2 > self.duration:
             a2, b2 = max(0.0, self.duration - span), self.duration
         self.view = (a2, b2)
+        self._schedule_thumb_request()
         self.update()
 
     def pan(self, dt: float):
@@ -145,6 +172,7 @@ class TimelineWidget(QWidget):
         span = b - a
         a = min(max(a + dt, 0.0), max(self.duration - span, 0.0))
         self.view = (a, a + span)
+        self._schedule_thumb_request()
         self.update()
 
     def ensure_visible(self, t: float):
@@ -152,7 +180,64 @@ class TimelineWidget(QWidget):
         if not (a <= t <= b):
             span = b - a
             self.view = (max(0.0, t - span / 2), min(self.duration, t + span / 2))
+            self._schedule_thumb_request()
             self.update()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._schedule_thumb_request()
+
+    # ---------- 缩略图按视窗按需抽取 ----------
+    def _schedule_thumb_request(self):
+        if self.duration > 0 and self.width() > 0:
+            self._thumb_req.start()
+
+    def _visible_grid(self) -> tuple[float, int, int]:
+        """当前视窗的缩略图时间网格：(step, k0, k1)，格子时间为 k*step，步长对齐 nice 值。"""
+        w = max(self.width(), 1)
+        a, b = self.view
+        span = max(b - a, 1e-6)
+        n = max(1, int(round(w / TARGET_CELL_W)))
+        dt = span / n
+        step = NICE_STEPS[0]
+        for s in NICE_STEPS:
+            if s <= dt * 1.0001:
+                step = s
+            else:
+                break
+        if dt < NICE_STEPS[0]:
+            step = dt                     # 极端放大：按当前跨度切格
+        k0 = math.floor(a / step)
+        k1 = math.ceil(b / step)
+        return step, k0, k1
+
+    def _nearest_thumb(self, t: float):
+        if not self.thumbs:
+            return None
+        i = bisect_left(self._thumb_times, t)
+        best = None
+        for j in (i - 1, i):
+            if 0 <= j < len(self.thumbs):
+                if best is None or abs(self.thumbs[j][0] - t) < abs(best[0] - t):
+                    best = self.thumbs[j]
+        return best
+
+    def _emit_thumbs_wanted(self):
+        if self.duration <= 0:
+            return
+        step, k0, k1 = self._visible_grid()
+        tol = max(0.04, step * 0.15)
+        need: list[float] = []
+        for k in range(k0, k1):
+            t = round(k * step, 3)
+            if t < 0 or t >= self.duration:
+                continue
+            nb = self._nearest_thumb(t)
+            if nb is not None and abs(nb[0] - t) <= tol:
+                continue
+            need.append(t)
+        if need:
+            self.thumbsWanted.emit(need)
 
     # ---------- 交互 ----------
     def _marker_at(self, x: float) -> int:
@@ -295,26 +380,52 @@ class TimelineWidget(QWidget):
         p.setPen(QColor("#3a3d42"))
         p.drawLine(0, RULER_H, w, RULER_H)
 
+    @staticmethod
+    def _draw_thumb_cover(p, r: QRectF, img):
+        """把缩略图按 cover 方式裁切填满格子（不变形）。"""
+        iw, ih = img.width(), img.height()
+        if iw <= 0 or ih <= 0 or r.width() <= 0 or r.height() <= 0:
+            return
+        src_ratio = iw / ih
+        dst_ratio = r.width() / r.height()
+        if src_ratio > dst_ratio:
+            sw, sh = ih * dst_ratio, ih
+            sx, sy = (iw - sw) / 2, 0.0
+        else:
+            sw, sh = iw, iw / dst_ratio
+            sx, sy = 0.0, (ih - sh) / 2
+        p.drawImage(r, img, QRectF(sx, sy, sw, sh))
+
     def _paint_thumbs(self, p, w, a, b):
-        """缩略图带：均匀抽的帧画在 ruler 下方；缩放视图时格子跟着变宽/裁掉。"""
+        """缩略图带：按当前视窗的时间网格逐格铺满；放大/平移后由后台继续补抽细帧。"""
         if not self.thumbs:
-            if self.thumb_total:
+            if self.duration:
                 p.setPen(DIM)
                 p.setFont(self.fnt)
                 p.drawText(QRectF(0, RULER_H + 1, w, THUMB_H - 2), Qt.AlignCenter, "缩略图生成中…")
             return
-        n = max(self.thumb_total, len(self.thumbs), 1)
-        cell = w / n if self.duration else 0
-        span = max(b - a, 1e-6)
-        for t, img in self.thumbs:
-            px = self.t2x(t)
-            cw = max(cell * (b - a) / self.duration if self.duration else 0, 24)
-            if px + cw < 0 or px > w:
+        step, k0, k1 = self._visible_grid()
+        tol = max(0.04, step * 0.15)
+        for k in range(k0, k1):
+            t0 = round(k * step, 3)
+            t1 = t0 + step
+            x1, x2 = self.t2x(t0), self.t2x(t1)
+            if x2 <= 0 or x1 >= w:
                 continue
-            r = QRectF(px, RULER_H + 1, cw, THUMB_H - 2)
-            p.drawImage(r, img)
+            r = QRectF(x1, RULER_H + 1, max(x2 - x1, 1.0), THUMB_H - 2)
+            nb = self._nearest_thumb(t0)
+            if nb is None:
+                p.fillRect(r, QColor("#23252a"))
+            elif abs(nb[0] - t0) <= tol:
+                self._draw_thumb_cover(p, r, nb[1])
+            else:
+                # 该格的精准帧还在后台抽，先用最近的一帧半透明垫着，不留空档
+                p.save()
+                p.setOpacity(0.40)
+                self._draw_thumb_cover(p, r, nb[1])
+                p.restore()
             p.setPen(QColor(0, 0, 0, 90))
-            p.drawLine(int(px), RULER_H + 1, int(px), RULER_H + THUMB_H)
+            p.drawLine(int(x1), RULER_H + 1, int(x1), RULER_H + THUMB_H)
         p.setPen(QColor("#3a3d42"))
         p.drawLine(0, RULER_H + THUMB_H, w, RULER_H + THUMB_H)
 
