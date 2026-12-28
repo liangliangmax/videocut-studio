@@ -14,3 +14,6 @@ deps/*.exe
 deps/*.dll
 deps/*.dylib
 deps/*.so
+!deps/ffmpeg.exe
+!deps/ffprobe.exe
+!deps/libmpv-2.dll
